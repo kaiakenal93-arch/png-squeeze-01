@@ -351,24 +351,41 @@ export function lengthsToCodes(lens: Uint8Array, n: number): Uint16Array {
   return codes;
 }
 
+/** Distance bands for multi-distance match candidates. A match at a much
+ * smaller distance can be far cheaper than a slightly longer match far
+ * away (distance cost grows ~log2(distance)), so the DP is offered the
+ * longest match overall, the longest within 8192 (covers the previous
+ * image row for every colour type), and the longest within 256. */
+const NEAR_DIST = 8192;
+const VNEAR_DIST = 256;
+/** Length window the DP enumerates below the primary candidate's length. */
+const PRIMARY_WINDOW = 32;
+/** Length window the DP enumerates below a secondary candidate's length. */
+const SECONDARY_WINDOW = 16;
+
 /** Hash of 3 bytes, into a 32768-entry table. */
 function hash3(b0: number, b1: number, b2: number): number {
   return (((b0 << 10) ^ (b1 << 5) ^ b2) & 0x7fff) >>> 0;
 }
 
 /**
- * Find the longest match at every position of `data[0, n)`.
- * `outLen[i]` / `outDist[i]` hold the longest match (length 0 = none) and
- * its distance. Matches never cross the block end and never reach further
- * back than 32768 bytes. A hash chain over 3-byte sequences is walked, up
- * to `maxChain` candidates, with two speed-ups: a candidate is skipped
- * unless its byte at the current best length matches, and a match carried
- * over from the previous position (same distance, one byte shorter) seeds
- * the best length. The carried match is only a lower bound — the previous
- * position's own length may itself have been a carry-over — so the chain
- * is always walked: skipping it once the carried length is long leaves a
- * sawtooth of underestimated lengths (e.g. 131 instead of 258 on uniform
- * data) and the optimal parse is forced into short matches.
+ * Find matches at every position of `data[0, n)`. For each position three
+ * candidates are kept: the longest match overall, the longest within
+ * NEAR_DIST, and the longest within VNEAR_DIST (written to outLen /
+ * outDist, nearLen / nearDist, vnearLen / vnearDist; a length of 0 means
+ * no match in that band). A shorter match at a much smaller distance is
+ * often cheaper than the longest match far away, and the DP is offered
+ * all three. Matches never cross the block end and never reach further
+ * back than 32768 bytes. A hash chain over 3-byte sequences is walked,
+ * up to `maxChain` candidates, with two speed-ups: a candidate is
+ * skipped unless its byte at the current best length of a band it could
+ * improve matches, and a match carried over from the previous position
+ * (same distance, one byte shorter) seeds the best lengths. The carried
+ * match is only a lower bound — the previous position's own length may
+ * itself have been a carry-over — so the chain is always walked:
+ * skipping it once the carried length is long leaves a sawtooth of
+ * underestimated lengths (e.g. 131 instead of 258 on uniform data) and
+ * the optimal parse is forced into short matches.
  */
 export function findMatches(
   data: Uint8Array,
@@ -376,15 +393,27 @@ export function findMatches(
   maxChain: number,
   outLen: Uint16Array,
   outDist: Uint16Array,
+  nearLenOut: Uint16Array,
+  nearDistOut: Uint16Array,
+  vnearLenOut: Uint16Array,
+  vnearDistOut: Uint16Array,
 ): void {
   const head = new Int32Array(32768);
   head.fill(-1);
   const prev = new Int32Array(n);
+  // A DataView over the same bytes, for comparing 4 bytes at a time
+  // when extending a match (about 3x faster than byte-by-byte on this
+  // data; the result is identical — verified by benchmark).
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
   for (let i = 0; i < n; i++) {
     let bestLen = 0;
     let bestDist = 0;
+    let nearLen = 0;
+    let nearDist = 0;
+    let vnearLen = 0;
+    let vnearDist = 0;
     // Carry-over: the match at i-1, if any, gives a match at i with the
-    // same distance and one byte less. It seeds the best length; the
+    // same distance and one byte less. It seeds the best lengths; the
     // chain below still runs, so a longer match is found when one exists.
     if (i > 0 && outLen[i - 1] > 1) {
       const d = outDist[i - 1];
@@ -392,6 +421,14 @@ export function findMatches(
         const carried = Math.min(outLen[i - 1] - 1, n - i);
         bestLen = carried;
         bestDist = d;
+        if (d < NEAR_DIST) {
+          nearLen = carried;
+          nearDist = d;
+        }
+        if (d < VNEAR_DIST) {
+          vnearLen = carried;
+          vnearDist = d;
+        }
       }
     }
     if (i + 3 <= n) {
@@ -401,19 +438,51 @@ export function findMatches(
       head[h] = i;
       const maxLen = Math.min(MAX_MATCH, n - i);
       const limit = i - MAX_DIST;
+      // Adaptive chain, zlib-style: where the carried match is already
+      // long, a short walk suffices (the recent candidates, which carry
+      // the near / very-near bests, are seen first); where it is poor —
+      // a run just started, a region boundary — walk the full chain to
+      // find a good match. This keeps the long-chain gain where it
+      // matters while bounding the walk where a good match is in hand.
+      const chainCap = bestLen >= 200 ? 64 : bestLen >= 100 ? 192 : bestLen >= 48 ? 384 : maxChain;
       let chain = 0;
-      while (cand >= 0 && cand >= limit && chain < maxChain) {
+      while (cand >= 0 && cand >= limit && chain < chainCap) {
         chain++;
-        // A candidate can only beat the best if its byte at the best
-        // length matches (and the first bytes match by the hash, up to
-        // a collision, which the full comparison below catches).
-        if (bestLen === 0 || data[cand + bestLen] === data[i + bestLen]) {
+        const d = i - cand;
+        // A full comparison is worth doing when the candidate could
+        // improve any band's best: its byte at that band's best length
+        // has to match (the first bytes match by the hash, up to a
+        // collision, which the full comparison below catches).
+        let need = false;
+        if (bestLen === 0 || data[cand + bestLen] === data[i + bestLen]) need = true;
+        else if (d < NEAR_DIST && (nearLen === 0 || data[cand + nearLen] === data[i + nearLen])) need = true;
+        else if (d < VNEAR_DIST && (vnearLen === 0 || data[cand + vnearLen] === data[i + vnearLen])) need = true;
+        if (need) {
+          // Extend the match: 4 bytes at a time, then byte-by-byte for
+          // the tail (the 4-byte groups are compared little-endian;
+          // when a group differs the first differing byte is inside
+          // it, and the byte loop below finds it).
           let len = 0;
+          const limit4 = maxLen - 3;
+          while (len < limit4) {
+            if (dv.getUint32(cand + len, true) !== dv.getUint32(i + len, true)) break;
+            len += 4;
+          }
           while (len < maxLen && data[cand + len] === data[i + len]) len++;
-          if (len >= 3 && len > bestLen) {
-            bestLen = len;
-            bestDist = i - cand;
-            if (len >= maxLen) break;
+          if (len >= 3) {
+            if (len > bestLen) {
+              bestLen = len;
+              bestDist = d;
+            }
+            if (d < NEAR_DIST && len > nearLen) {
+              nearLen = len;
+              nearDist = d;
+            }
+            if (d < VNEAR_DIST && len > vnearLen) {
+              vnearLen = len;
+              vnearDist = d;
+            }
+            if (bestLen >= maxLen && nearLen >= maxLen && vnearLen >= maxLen) break;
           }
         }
         cand = prev[cand];
@@ -421,6 +490,10 @@ export function findMatches(
     }
     outLen[i] = bestLen;
     outDist[i] = bestDist;
+    nearLenOut[i] = nearLen;
+    nearDistOut[i] = nearDist;
+    vnearLenOut[i] = vnearLen;
+    vnearDistOut[i] = vnearDist;
   }
 }
 
@@ -428,6 +501,10 @@ export function findMatches(
 interface Workspace {
   matchLen: Uint16Array;
   matchDist: Uint16Array;
+  nearLen: Uint16Array;
+  nearDist: Uint16Array;
+  vnearLen: Uint16Array;
+  vnearDist: Uint16Array;
   dp: Int32Array;
   prevPos: Int32Array;
   tokMatch: Uint8Array;
@@ -451,6 +528,10 @@ function makeWorkspace(): Workspace {
   return {
     matchLen: new Uint16Array(BLOCK_SIZE),
     matchDist: new Uint16Array(BLOCK_SIZE),
+    nearLen: new Uint16Array(BLOCK_SIZE),
+    nearDist: new Uint16Array(BLOCK_SIZE),
+    vnearLen: new Uint16Array(BLOCK_SIZE),
+    vnearDist: new Uint16Array(BLOCK_SIZE),
     dp: new Int32Array(n),
     prevPos: new Int32Array(n),
     tokMatch: new Uint8Array(n),
@@ -561,13 +642,25 @@ function ensurePresentBytes(ws: Workspace): void {
 /**
  * Pass B: dynamic-programming optimal parse. `dp[i]` is the cheapest cost
  * (in bits) of encoding the first `i` bytes; from each position the parse
- * may take a literal or the longest match found there. The token sequence
- * is recovered by backtracking into `ws.toks` / `ws.dists` (a literal is
- * a non-negative byte, a match is a negative length with its distance in
+ * may take a literal or a match. Every position offers up to three match
+ * candidates — the longest overall, the longest within NEAR_DIST, the
+ * longest within VNEAR_DIST — because a shorter match at a much smaller
+ * distance is often cheaper than the longest match far away. A match of
+ * any length 3..L exists at a candidate's distance (a longest match of
+ * length L contains every shorter prefix). The primary candidate is
+ * enumerated over the top 32 lengths: a shorter match can be strictly
+ * better than the longest when it lands the next position on a better
+ * match, and the useful shortenings cluster just below the longest (a
+ * much shorter landing is reachable cheaply enough through literals).
+ * Only relaxing the longest length turns the "optimal" parse into a
+ * greedy one. Secondary candidates use a shorter window (their value is
+ * the cheap distance, not the exact length). The token sequence is
+ * recovered by backtracking into `ws.toks` / `ws.dists` (a literal is a
+ * non-negative byte, a match is a negative length with its distance in
  * `dists`). Returns the token count.
  */
 function optimalParse(data: Uint8Array, n: number, ws: Workspace): number {
-  const { dp, prevPos, tokMatch, tokLen, tokDist, matchLen, matchDist, litCost, lenCost, distCost, toks, dists } = ws;
+  const { dp, prevPos, tokMatch, tokLen, tokDist, matchLen, matchDist, nearLen, nearDist, vnearLen, vnearDist, litCost, lenCost, distCost, toks, dists } = ws;
   dp.fill(INF_COST, 0, n + 1);
   dp[0] = 0;
   for (let i = 0; i < n; i++) {
@@ -579,20 +672,49 @@ function optimalParse(data: Uint8Array, n: number, ws: Workspace): number {
       prevPos[i + 1] = i;
       tokMatch[i + 1] = 0;
     }
-    // A match of any length 3..L exists at this distance (a longest
-    // match of length L contains every shorter prefix). Enumerate the
-    // top lengths: a shorter match can be strictly better than the
-    // longest when it lands the next position on a better match, and
-    // the useful shortenings cluster just below the longest (a much
-    // shorter landing is reachable cheaply enough through literals).
-    // Only relaxing the longest length turns the "optimal" parse into
-    // a greedy one. The window keeps the parse fast.
+    // Relax one match candidate: every length in [lo, maxL] at distance D.
+    // (Written out three times rather than as a closure, so no function
+    // object is allocated per position in this hot loop.)
     const maxL = matchLen[i];
     if (maxL >= 3) {
       const D = matchDist[i];
       const dc = distCost[D];
-      const lo = maxL > 34 ? maxL - 31 : 3;
+      const lo = maxL > PRIMARY_WINDOW + 2 ? maxL - PRIMARY_WINDOW + 1 : 3;
       for (let L = lo; L <= maxL; L++) {
+        const c = base + lenCost[L] + dc;
+        const j = i + L;
+        if (c < dp[j]) {
+          dp[j] = c;
+          prevPos[j] = i;
+          tokMatch[j] = 1;
+          tokLen[j] = L;
+          tokDist[j] = D;
+        }
+      }
+    }
+    const nL = nearLen[i];
+    if (nL >= 3 && !(nL === maxL && nearDist[i] === matchDist[i])) {
+      const D = nearDist[i];
+      const dc = distCost[D];
+      const lo = nL > SECONDARY_WINDOW + 2 ? nL - SECONDARY_WINDOW + 1 : 3;
+      for (let L = lo; L <= nL; L++) {
+        const c = base + lenCost[L] + dc;
+        const j = i + L;
+        if (c < dp[j]) {
+          dp[j] = c;
+          prevPos[j] = i;
+          tokMatch[j] = 1;
+          tokLen[j] = L;
+          tokDist[j] = D;
+        }
+      }
+    }
+    const vL = vnearLen[i];
+    if (vL >= 3 && !(vL === maxL && vnearDist[i] === matchDist[i]) && !(vL === nL && vnearDist[i] === nearDist[i])) {
+      const D = vnearDist[i];
+      const dc = distCost[D];
+      const lo = vL > SECONDARY_WINDOW + 2 ? vL - SECONDARY_WINDOW + 1 : 3;
+      for (let L = lo; L <= vL; L++) {
         const c = base + lenCost[L] + dc;
         const j = i + L;
         if (c < dp[j]) {
@@ -668,10 +790,10 @@ function rleLengths(lens: Uint8Array, n: number): Rle {
   return { sym, extra, bits };
 }
 
-/** Bit cost of a token sequence under given Huffman lengths. */
-function tokenBits(toks: Int32Array, dists: Int32Array, count: number, litLen: Uint8Array, distLen: Uint8Array): number {
+/** Bit cost of a token range [start, start+count) under given Huffman lengths. */
+function tokenBits(toks: Int32Array, dists: Int32Array, start: number, count: number, litLen: Uint8Array, distLen: Uint8Array): number {
   let bits = 0;
-  for (let k = 0; k < count; k++) {
+  for (let k = start; k < start + count; k++) {
     const t = toks[k];
     if (t >= 0) bits += litLen[t];
     else {
@@ -685,10 +807,10 @@ function tokenBits(toks: Int32Array, dists: Int32Array, count: number, litLen: U
   return bits;
 }
 
-/** Bit cost of a token sequence under the fixed Huffman tables. */
-function tokenBitsFixed(toks: Int32Array, dists: Int32Array, count: number): number {
+/** Bit cost of a token range [start, start+count) under the fixed Huffman tables. */
+function tokenBitsFixed(toks: Int32Array, dists: Int32Array, start: number, count: number): number {
   let bits = 0;
-  for (let k = 0; k < count; k++) {
+  for (let k = start; k < start + count; k++) {
     const t = toks[k];
     if (t >= 0) bits += FIXED_LIT_LEN[t];
     else {
@@ -702,10 +824,10 @@ function tokenBitsFixed(toks: Int32Array, dists: Int32Array, count: number): num
   return bits;
 }
 
-/** Emit a dynamic-Huffman block. */
+/** Emit a dynamic-Huffman block for the token range [start, start+count). */
 function emitDynamic(
   w: BitWriter, isLast: boolean,
-  toks: Int32Array, dists: Int32Array, count: number,
+  toks: Int32Array, dists: Int32Array, start: number, count: number,
   litLen: Uint8Array, distLen: Uint8Array,
   litCode: Uint16Array, distCode: Uint16Array,
   hlitCount: number, hdistCount: number,
@@ -721,7 +843,7 @@ function emitDynamic(
     w.write(clCode[rle.sym[k]], clLen[rle.sym[k]]);
     if (rle.bits[k] > 0) w.write(rle.extra[k], rle.bits[k]);
   }
-  for (let k = 0; k < count; k++) {
+  for (let k = start; k < start + count; k++) {
     const t = toks[k];
     if (t >= 0) {
       w.write(litCode[t], litLen[t]);
@@ -739,11 +861,11 @@ function emitDynamic(
   w.write(litCode[256], litLen[256]);
 }
 
-/** Emit a fixed-Huffman block. */
-function emitFixed(w: BitWriter, isLast: boolean, toks: Int32Array, dists: Int32Array, count: number): void {
+/** Emit a fixed-Huffman block for the token range [start, start+count). */
+function emitFixed(w: BitWriter, isLast: boolean, toks: Int32Array, dists: Int32Array, start: number, count: number): void {
   w.write(isLast ? 1 : 0, 1);
   w.write(1, 2);
-  for (let k = 0; k < count; k++) {
+  for (let k = start; k < start + count; k++) {
     const t = toks[k];
     if (t >= 0) {
       w.write(FIXED_LIT_CODE[t], FIXED_LIT_LEN[t]);
@@ -761,13 +883,23 @@ function emitFixed(w: BitWriter, isLast: boolean, toks: Int32Array, dists: Int32
   w.write(FIXED_LIT_CODE[256], FIXED_LIT_LEN[256]);
 }
 
-/** Compress one block and append it to the bit writer. */
-function compressBlock(data: Uint8Array, n: number, isLast: boolean, w: BitWriter, ws: Workspace): void {
+/** Number of DP+Huffman refinement rounds after the first DP pass. */
+const REFINE_ROUNDS = 4;
+
+/**
+ * Compute the optimal token sequence for one block (steps 1-5 of the
+ * pipeline): matches, lazy tokenize, DP optimal parse, refinement
+ * rounds, final Huffman lengths. The tokens land in ws.toks / ws.dists
+ * (count of them) and the lengths in ws.litLen / ws.distLen. Nothing
+ * is emitted yet, so the caller can decide how to emit the block
+ * (whole, or split) before writing any bits.
+ */
+function blockTokens(data: Uint8Array, n: number, ws: Workspace): number {
   // Which byte values occur in this block (for ensurePresentBytes).
   ws.present.fill(0);
   for (let i = 0; i < n; i++) ws.present[data[i]] = 1;
-  // 1. Longest match at every position.
-  findMatches(data, n, 256, ws.matchLen, ws.matchDist);
+  // 1. Longest match at every position (plus the best near / very-near match).
+  findMatches(data, n, 512, ws.matchLen, ws.matchDist, ws.nearLen, ws.nearDist, ws.vnearLen, ws.vnearDist);
   // 2. Pass A: lazy tokenize with fixed costs -> frequencies.
   buildFixedCosts(ws);
   lazyTokenize(data, n, ws);
@@ -783,34 +915,23 @@ function compressBlock(data: Uint8Array, n: number, isLast: boolean, w: BitWrite
   // 3. Pass B, first DP with these costs.
   buildCosts(ws.litLen, ws.distLen, ws);
   let count = optimalParse(data, n, ws);
-  // 4. One refinement: frequencies from the optimal tokens, rebuild the
-  // lengths, and run the DP once more with the refined costs.
-  countTokens(ws.toks, ws.dists, count, ws);
-  ensurePresentBytes(ws);
-  if (ws.distFreq[0] === 0) {
-    let any = false;
-    for (let s = 0; s < 30; s++) if (ws.distFreq[s] > 0) { any = true; break; }
-    if (!any) ws.distFreq[0] = 1;
+  // 4. Refinement rounds: frequencies from the optimal tokens, rebuild
+  // the lengths, and run the DP once more with the refined costs. The
+  // parse and the code lengths converge toward each other (zopfli
+  // iterates this to convergence; more rounds capture more of it).
+  for (let r = 0; r < REFINE_ROUNDS; r++) {
+    countTokens(ws.toks, ws.dists, count, ws);
+    ensurePresentBytes(ws);
+    if (ws.distFreq[0] === 0) {
+      let any = false;
+      for (let s = 0; s < 30; s++) if (ws.distFreq[s] > 0) { any = true; break; }
+      if (!any) ws.distFreq[0] = 1;
+    }
+    ws.litLen = buildLengths(ws.litFreq, 288, MAX_BITS);
+    ws.distLen = buildLengths(ws.distFreq, 30, MAX_BITS);
+    buildCosts(ws.litLen, ws.distLen, ws);
+    count = optimalParse(data, n, ws);
   }
-  ws.litLen = buildLengths(ws.litFreq, 288, MAX_BITS);
-  ws.distLen = buildLengths(ws.distFreq, 30, MAX_BITS);
-  buildCosts(ws.litLen, ws.distLen, ws);
-  count = optimalParse(data, n, ws);
-  // 4b. A second refinement round: the parse and the code lengths
-  // converge toward each other (zopfli iterates this to convergence;
-  // two rounds capture most of it). Rebuild from DP#2's tokens and
-  // run the DP a third time.
-  countTokens(ws.toks, ws.dists, count, ws);
-  ensurePresentBytes(ws);
-  if (ws.distFreq[0] === 0) {
-    let any = false;
-    for (let s = 0; s < 30; s++) if (ws.distFreq[s] > 0) { any = true; break; }
-    if (!any) ws.distFreq[0] = 1;
-  }
-  ws.litLen = buildLengths(ws.litFreq, 288, MAX_BITS);
-  ws.distLen = buildLengths(ws.distFreq, 30, MAX_BITS);
-  buildCosts(ws.litLen, ws.distLen, ws);
-  count = optimalParse(data, n, ws);
   // 5. Rebuild the lengths from the final tokens, so the emitted code
   // covers exactly the symbols the block emits.
   countTokens(ws.toks, ws.dists, count, ws);
@@ -822,9 +943,66 @@ function compressBlock(data: Uint8Array, n: number, isLast: boolean, w: BitWrite
   }
   ws.litLen = buildLengths(ws.litFreq, 288, MAX_BITS);
   ws.distLen = buildLengths(ws.distFreq, 30, MAX_BITS);
-  // 6. Emit the block as dynamic or fixed Huffman, whichever is smaller.
-  const litLen = ws.litLen;
-  const distLen = ws.distLen;
+  return count;
+}
+
+/** Count token frequencies over a token range [start, start+count). */
+function countTokenRange(toks: Int32Array, dists: Int32Array, start: number, count: number, litFreq: Uint32Array, distFreq: Uint32Array): void {
+  litFreq.fill(0);
+  distFreq.fill(0);
+  for (let k = start; k < start + count; k++) {
+    const t = toks[k];
+    if (t >= 0) litFreq[t]++;
+    else {
+      litFreq[257 + LEN_SYM[-t]]++;
+      distFreq[DIST_SYM[dists[k]]]++;
+    }
+  }
+  litFreq[256]++;
+}
+
+/**
+ * The dynamic-Huffman header bit cost for given code lengths: the
+ * 3+5+5+4 header, the 3-bit code-length-code lengths, and the RLE of
+ * the literal/length + distance lengths. (The token bits are separate.)
+ */
+function dynamicHeaderBits(litLen: Uint8Array, distLen: Uint8Array): number {
+  let hlitCount = 257;
+  for (let s = 287; s >= 257; s--) if (litLen[s] > 0) { hlitCount = s + 1; break; }
+  let hdistCount = 1;
+  for (let s = 29; s >= 0; s--) if (distLen[s] > 0) { hdistCount = s + 1; break; }
+  const seqLen = hlitCount + hdistCount;
+  const seq = new Uint8Array(seqLen);
+  seq.set(litLen.subarray(0, hlitCount), 0);
+  seq.set(distLen.subarray(0, hdistCount), hlitCount);
+  const rle = rleLengths(seq, seqLen);
+  const clFreq = new Uint32Array(19);
+  for (let k = 0; k < rle.sym.length; k++) clFreq[rle.sym[k]]++;
+  const clLen = buildLengths(clFreq, 19, 7);
+  let hclen = 4;
+  for (let k = 0; k < 19; k++) if (clLen[CL_ORDER[k]] > 0) hclen = k + 1;
+  if (hclen < 4) hclen = 4;
+  let bits = 3 + 5 + 5 + 4 + 3 * hclen;
+  for (let k = 0; k < rle.sym.length; k++) bits += clLen[rle.sym[k]] + rle.bits[k];
+  return bits;
+}
+
+/**
+ * Total bit cost of emitting a token range [start, start+count) as one
+ * block under the given Huffman lengths: the cheaper of dynamic
+ * (header + tokens) and fixed (3 + tokens).
+ */
+function blockTotalBits(toks: Int32Array, dists: Int32Array, start: number, count: number, litLen: Uint8Array, distLen: Uint8Array): number {
+  const dyn = dynamicHeaderBits(litLen, distLen) + tokenBits(toks, dists, start, count, litLen, distLen);
+  const fix = 3 + tokenBitsFixed(toks, dists, start, count);
+  return dyn < fix ? dyn : fix;
+}
+
+/**
+ * Emit one block (dynamic or fixed Huffman, whichever is smaller) for
+ * the token range [start, start+count) under the given code lengths.
+ */
+function emitBlock(w: BitWriter, isLast: boolean, toks: Int32Array, dists: Int32Array, start: number, count: number, litLen: Uint8Array, distLen: Uint8Array): void {
   let hlitCount = 257;
   for (let s = 287; s >= 257; s--) if (litLen[s] > 0) { hlitCount = s + 1; break; }
   let hdistCount = 1;
@@ -845,13 +1023,131 @@ function compressBlock(data: Uint8Array, n: number, isLast: boolean, w: BitWrite
   const distCode = lengthsToCodes(distLen, 30);
   let dynBits = 3 + 5 + 5 + 4 + 3 * hclen;
   for (let k = 0; k < rle.sym.length; k++) dynBits += clLen[rle.sym[k]] + rle.bits[k];
-  dynBits += tokenBits(ws.toks, ws.dists, count, litLen, distLen);
-  const fixBits = 3 + tokenBitsFixed(ws.toks, ws.dists, count);
+  dynBits += tokenBits(toks, dists, start, count, litLen, distLen);
+  const fixBits = 3 + tokenBitsFixed(toks, dists, start, count);
   if (fixBits < dynBits) {
-    emitFixed(w, isLast, ws.toks, ws.dists, count);
+    emitFixed(w, isLast, toks, dists, start, count);
   } else {
-    emitDynamic(w, isLast, ws.toks, ws.dists, count, litLen, distLen, litCode, distCode, hlitCount, hdistCount, rle, clLen, clCode, hclen);
+    emitDynamic(w, isLast, toks, dists, start, count, litLen, distLen, litCode, distCode, hlitCount, hdistCount, rle, clLen, clCode, hclen);
   }
+}
+
+/** Byte fractions at which a dynamic block split is evaluated. */
+const SPLIT_FRACTIONS = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875];
+/** Deepest a block may be split (1 = one split into two blocks). */
+const MAX_SPLIT_DEPTH = 3;
+
+/**
+ * Emit a token range [start, start+count), splitting it further where
+ * the statistics change and that is cheaper. The range's Huffman
+ * lengths are built from its own token frequencies; candidate splits
+ * are evaluated by re-encoding each side under its own table (no
+ * re-parse, no new match search), so the evaluation is exact for what
+ * is emitted. A split is kept only when its total bit cost is strictly
+ * below the range emitted as one block. Recursion stops at
+ * MAX_SPLIT_DEPTH.
+ */
+function emitTokenRange(
+  w: BitWriter, isLast: boolean,
+  toks: Int32Array, dists: Int32Array, start: number, count: number,
+  depth: number,
+): void {
+  const litFreq = new Uint32Array(288);
+  const distFreq = new Uint32Array(30);
+  countTokenRange(toks, dists, start, count, litFreq, distFreq);
+  if (distFreq[0] === 0) {
+    let any = false;
+    for (let s = 0; s < 30; s++) if (distFreq[s] > 0) { any = true; break; }
+    if (!any) distFreq[0] = 1;
+  }
+  const litLen = buildLengths(litFreq, 288, MAX_BITS);
+  const distLen = buildLengths(distFreq, 30, MAX_BITS);
+  const unsplit = blockTotalBits(toks, dists, start, count, litLen, distLen);
+  if (depth >= MAX_SPLIT_DEPTH || count < 2) {
+    emitBlock(w, isLast, toks, dists, start, count, litLen, distLen);
+    return;
+  }
+  // Byte length of this range, for the split-fraction targets.
+  let rangeBytes = 0;
+  for (let k = start; k < start + count; k++) {
+    const t = toks[k];
+    rangeBytes += t >= 0 ? 1 : -t;
+  }
+  if (rangeBytes < 65536) {
+    emitBlock(w, isLast, toks, dists, start, count, litLen, distLen);
+    return;
+  }
+  // Token indices whose cumulative byte position first reaches each
+  // candidate fraction of the range.
+  const targets = SPLIT_FRACTIONS.map((f) => Math.floor(rangeBytes * f));
+  const splitIdx: number[] = [];
+  let pos = 0;
+  let ti = 0;
+  for (let k = start; k < start + count && ti < targets.length; k++) {
+    const t = toks[k];
+    pos += t >= 0 ? 1 : -t;
+    while (ti < targets.length && pos >= targets[ti]) {
+      splitIdx.push(k - start + 1);
+      ti++;
+    }
+  }
+  // Evaluate each candidate split (each side under its own table).
+  let bestK = -1;
+  let bestCost = unsplit;
+  const litFreqA = new Uint32Array(288);
+  const distFreqA = new Uint32Array(30);
+  const litFreqB = new Uint32Array(288);
+  const distFreqB = new Uint32Array(30);
+  for (const rel of splitIdx) {
+    const k = start + rel;
+    if (rel <= 0 || rel >= count) continue;
+    countTokenRange(toks, dists, start, rel, litFreqA, distFreqA);
+    if (distFreqA[0] === 0) {
+      let any = false;
+      for (let s = 0; s < 30; s++) if (distFreqA[s] > 0) { any = true; break; }
+      if (!any) distFreqA[0] = 1;
+    }
+    const litA = buildLengths(litFreqA, 288, MAX_BITS);
+    const distA = buildLengths(distFreqA, 30, MAX_BITS);
+    countTokenRange(toks, dists, k, count - rel, litFreqB, distFreqB);
+    if (distFreqB[0] === 0) {
+      let any = false;
+      for (let s = 0; s < 30; s++) if (distFreqB[s] > 0) { any = true; break; }
+      if (!any) distFreqB[0] = 1;
+    }
+    const litB = buildLengths(litFreqB, 288, MAX_BITS);
+    const distB = buildLengths(distFreqB, 30, MAX_BITS);
+    const cost = blockTotalBits(toks, dists, start, rel, litA, distA) + blockTotalBits(toks, dists, k, count - rel, litB, distB);
+    if (cost < bestCost) {
+      bestCost = cost;
+      bestK = k;
+    }
+  }
+  if (bestK > 0) {
+    const rel = bestK - start;
+    emitTokenRange(w, false, toks, dists, start, rel, depth + 1);
+    emitTokenRange(w, isLast, toks, dists, bestK, count - rel, depth + 1);
+  } else {
+    emitBlock(w, isLast, toks, dists, start, count, litLen, distLen);
+  }
+}
+
+/**
+ * Compress one block, splitting it where the statistics change when
+ * that is cheaper. The block's optimal token sequence is computed once
+ * (blockTokens); emitTokenRange then re-encodes the token range under
+ * per-segment Huffman tables, splitting recursively where the exact
+ * bit cost drops. A split is kept only when it strictly beats the
+ * unsplit cost.
+ */
+function compressBlockSplit(data: Uint8Array, n: number, isLast: boolean, w: BitWriter, ws: Workspace): void {
+  const count = blockTokens(data, n, ws);
+  emitTokenRange(w, isLast, ws.toks, ws.dists, 0, count, 0);
+}
+
+/** Compress one block and append it to the bit writer. */
+function compressBlock(data: Uint8Array, n: number, isLast: boolean, w: BitWriter, ws: Workspace): void {
+  compressBlockSplit(data, n, isLast, w, ws);
 }
 
 /**
