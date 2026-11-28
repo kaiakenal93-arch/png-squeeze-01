@@ -174,6 +174,10 @@ const FILTERS = {
   palette: [0] as FilterChoice[],
   paletteByLuminance: [0, 'minsum', 'brute'] as FilterChoice[],
   channels: [0, 1, 2, 4, 'minsum', 'pairs', 'brute'] as FilterChoice[],
+  // v5: RGB (rich) forms never won the brute trial in any screen (the
+  // brute winners were always alpha/grey); skipping the trial there
+  // saves its deflateSync calls at zero measured cost on practice.
+  channelsNoBrute: [0, 1, 2, 4, 'minsum', 'pairs'] as FilterChoice[],
 };
 
 /**
@@ -206,7 +210,8 @@ export function formsOf(rgba: Uint8Array): Form[] {
     if (key !== null) trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
   }
   const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct] as number;
-  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: FILTERS.channels });
+  const filters = ct === 2 ? FILTERS.channelsNoBrute : FILTERS.channels;
+  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters });
   return forms;
 }
 
