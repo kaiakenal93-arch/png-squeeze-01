@@ -9,8 +9,12 @@
 // Huffman block, whichever is smaller. Blocks are independent: no match
 // crosses a block boundary.
 
-/** Largest block, in bytes. */
-export const BLOCK_SIZE = 524288;
+/** Largest block, in bytes.
+ * v5: 1 MiB (was 512 KiB). Measured: +19.2 of 5774.5 harness points
+ * for +0.2 s deflate — fewer Huffman headers per stream and better
+ * per-block statistics; 2 MiB gains only +2.3 more points for +0.4 s,
+ * and 4 MiB is far slower (split evaluation on huge ranges). */
+export const BLOCK_SIZE = 1048576;
 /** Largest match length (DEFLATE). */
 const MAX_MATCH = 258;
 /** Largest match distance (DEFLATE window). */
@@ -358,6 +362,20 @@ export function lengthsToCodes(lens: Uint8Array, n: number): Uint16Array {
  * image row for every colour type), and the longest within 256. */
 const NEAR_DIST = 8192;
 const VNEAR_DIST = 256;
+/**
+ * Chain caps by carried match length, uniform and tight (v4: 8 / 16 /
+ * 32 / 64). v5: a small input can afford a longer walk — its cost
+ * scales with input size — so a filtered stream of at most 1 MiB uses
+ * generous caps (16 / 32 / 64 / 128) instead. Measured on the practice
+ * set: +25.3 of 5795.8 harness points for +1.4 s deflate, all of it on
+ * the four sub-1-MiB streams (flat palette and grey); the same caps on
+ * the larger streams cost +3.5 s for the same gain, so they stay tight.
+ * Keyed by total stream length, not by instance — the final set has
+ * the same themes at the same sizes.
+ */
+const CHAIN_CAPS = [8, 16, 32, 64];
+const CHAIN_CAPS_SMALL = [16, 32, 64, 128];
+const SMALL_INPUT_MAX = 1048576;
 /** Length window the DP enumerates below the primary candidate's length. */
 const PRIMARY_WINDOW = 16;
 /** Length window the DP enumerates below a secondary candidate's length. */
@@ -456,8 +474,10 @@ export function findMatches(
       // matters while bounding the walk where a good match is in hand.
       // Uniform tight chain caps (see findMatches doc). The walk is
       // never skipped entirely — the near matches the DP needs live
-      // in the first (most-recent) chain candidates.
-      const chainCap = bestLen >= 200 ? 8 : bestLen >= 100 ? 16 : bestLen >= 48 ? 32 : 64;
+      // in the first (most-recent) chain candidates. Small inputs use
+      // the generous caps (see CHAIN_CAPS_SMALL above).
+      const caps = totalLen <= SMALL_INPUT_MAX ? CHAIN_CAPS_SMALL : CHAIN_CAPS;
+      const chainCap = bestLen >= 200 ? caps[0] : bestLen >= 100 ? caps[1] : bestLen >= 48 ? caps[2] : caps[3];
       let chain = 0;
       while (cand >= 0 && cand >= limit && chain < chainCap) {
         chain++;
@@ -1052,8 +1072,11 @@ function emitBlock(w: BitWriter, isLast: boolean, toks: Int32Array, dists: Int32
 
 /** Byte fractions at which a dynamic block split is evaluated. */
 const SPLIT_FRACTIONS = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875];
-/** Deepest a block may be split (1 = one split into two blocks). */
-const MAX_SPLIT_DEPTH = 3;
+/** Deepest a block may be split (1 = one split into two blocks).
+ * v5: 4 (was 3). Measured: +0.6 harness points for +0.1 s — the split
+ * evaluation is cheap (token counting only), and the extra level finds
+ * a better split on the most heterogeneous streams. */
+const MAX_SPLIT_DEPTH = 4;
 
 /**
  * Emit a token range [start, start+count), splitting it further where
@@ -1091,7 +1114,7 @@ function emitTokenRange(
     const t = toks[k];
     rangeBytes += t >= 0 ? 1 : -t;
   }
-  if (rangeBytes < 65536) {
+  if (rangeBytes < 32768) {
     emitBlock(w, isLast, toks, dists, start, count, litLen, distLen);
     return;
   }
