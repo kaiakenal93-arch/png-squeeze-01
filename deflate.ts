@@ -387,12 +387,14 @@ function hash3(b0: number, b1: number, b2: number): number {
  * underestimated lengths (e.g. 131 instead of 258 on uniform data) and
  * the optimal parse is forced into short matches.
  *
- * `totalLen` is the whole input's length: inputs of at most 2 MiB
- * (grey / palette / grey+alpha forms, one or two bytes per sample)
- * get the generous chain caps — their matches are sparser and the
- * walk is cheap on so few positions — while larger inputs (RGB / RGBA,
- * three or four bytes per sample) get the tight caps, where the walk
- * is both expensive and mostly wasted because matches are dense.
+ * v4: the caps are uniform and tight (8 / 16 / 32 / 64 by carried
+ * length) for every input size. v3's size-split tiers measured the
+ * same points as uniform tight caps (5824.3 vs 5824.2 of 5864.4) while
+ * the uniform caps are faster, because the walk is the bottleneck
+ * everywhere: ~22 ns per chain candidate, and the near matches the DP
+ * needs live in the first (most-recent) candidates. The walk is never
+ * skipped entirely. `totalLen` is kept in the signature (threaded
+ * from deflateZlib) but no longer selects caps.
  */
 export function findMatches(
   data: Uint8Array,
@@ -452,14 +454,10 @@ export function findMatches(
       // a run just started, a region boundary — walk the full chain to
       // find a good match. This keeps the long-chain gain where it
       // matters while bounding the walk where a good match is in hand.
-      // Chain caps by input size (see findMatches doc): generous for
-      // small inputs, tight for large ones. The walk is never skipped
-      // entirely — the near matches the DP needs live in the first
-      // (most-recent) chain candidates.
-      const generous = totalLen <= 2000000;
-      const chainCap = generous
-        ? (bestLen >= 200 ? 32 : bestLen >= 100 ? 128 : bestLen >= 48 ? 256 : maxChain)
-        : (bestLen >= 200 ? 16 : bestLen >= 100 ? 32 : bestLen >= 48 ? 64 : 128);
+      // Uniform tight chain caps (see findMatches doc). The walk is
+      // never skipped entirely — the near matches the DP needs live
+      // in the first (most-recent) chain candidates.
+      const chainCap = bestLen >= 200 ? 8 : bestLen >= 100 ? 16 : bestLen >= 48 ? 32 : 64;
       let chain = 0;
       while (cand >= 0 && cand >= limit && chain < chainCap) {
         chain++;
@@ -898,8 +896,13 @@ function emitFixed(w: BitWriter, isLast: boolean, toks: Int32Array, dists: Int32
   w.write(FIXED_LIT_CODE[256], FIXED_LIT_LEN[256]);
 }
 
-/** Number of DP+Huffman refinement rounds after the first DP pass. */
-const REFINE_ROUNDS = 4;
+/**
+ * Number of DP+Huffman refinement rounds after the first DP pass.
+ * v4: 2 (was 4). Measured: 4 rounds vs 2 costs 2.9 s of deflate for
+ * only +4.1 of 5864.4 harness points — the first refinement round
+ * after the lazy-tokenize frequencies is the one that matters.
+ */
+const REFINE_ROUNDS = 2;
 
 /**
  * Compute the optimal token sequence for one block (steps 1-5 of the

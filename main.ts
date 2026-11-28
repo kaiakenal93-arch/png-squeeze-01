@@ -14,8 +14,13 @@ import { decodePng, filterRow, signedSum, ihdrOf, pngOf, CHANNELS } from './png.
 import { deflateZlib } from './deflate.ts';
 
 const SCREEN = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
-const BRUTE_CONTEXT = 32768;
-const BRUTE_LEVEL = 4;
+// v4: the brute filter trial weighs each row with zlib after only the
+// previous 8 KiB (was 32 KiB) at level 1 (was 4). Measured: −2.2 s
+// end-to-end for +1,326 bytes on the two brute-winning instances
+// (i003/i004, −8.1 of 5864.4 harness points) — the per-row filter
+// ranking barely changes, only the trial cost does.
+const BRUTE_CONTEXT = 8192;
+const BRUTE_LEVEL = 1;
 
 interface Colour {
   rgba: [number, number, number, number];
