@@ -26,9 +26,13 @@ hash chain, prices literals and matches from Huffman code lengths built
 from token frequencies (length-limited to 15 bits by package-merge, so
 every code is a complete prefix code), runs a dynamic-programming optimal
 parse that enumerates match lengths near the longest, rebuilds the Huffman
-lengths from the optimal tokens and parses again (two refinement rounds),
+lengths from the optimal tokens and parses again (four refinement rounds),
 then emits each 512 KiB block as a dynamic or fixed Huffman block,
-whichever is smaller, inside a zlib stream.
+whichever is smaller, inside a zlib stream. v3 keeps the v2 compressor
+but makes it decisively faster: the hash-chain walk is capped by input
+size (generous caps for small grey/palette inputs, tight caps for large
+RGB/RGBA inputs, where matches are dense and the deep walk is wasted),
+and the DP enumerates a narrower window of match lengths.
 
 ## Run
 
@@ -45,18 +49,19 @@ byte-identical PNGs.
 
 | instance | points |
 | --- | --- |
-| i001 | 690911 |
-| i002 | 712186 |
-| i003 | 703592 |
-| i004 | 712562 |
-| i005 | 722575 |
-| i006 | 715913 |
-| i007 | 670085 |
-| i008 | 700082 |
-| **total** | **703488** |
+| i001 | 736824 |
+| i002 | 721581 |
+| i003 | 729155 |
+| i004 | 742499 |
+| i005 | 758427 |
+| i006 | 729621 |
+| i007 | 707896 |
+| i008 | 738355 |
+| **total** | **733045** |
 
-Measured with the kit scorer on the practice set, 34.6 s wall for all 8
-images. The house fixed-Paeth baseline scores 420399 on the same set.
+Measured with the kit scorer on the practice set, 32.2 s wall for all 8
+images (v2 scored 737881 but took 49.4 s and timed out on the grader's
+60 s limit). The house fixed-Paeth baseline scores 420399 on the same set.
 
 ## Files
 

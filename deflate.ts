@@ -359,9 +359,9 @@ export function lengthsToCodes(lens: Uint8Array, n: number): Uint16Array {
 const NEAR_DIST = 8192;
 const VNEAR_DIST = 256;
 /** Length window the DP enumerates below the primary candidate's length. */
-const PRIMARY_WINDOW = 32;
+const PRIMARY_WINDOW = 16;
 /** Length window the DP enumerates below a secondary candidate's length. */
-const SECONDARY_WINDOW = 16;
+const SECONDARY_WINDOW = 8;
 
 /** Hash of 3 bytes, into a 32768-entry table. */
 function hash3(b0: number, b1: number, b2: number): number {
@@ -386,6 +386,13 @@ function hash3(b0: number, b1: number, b2: number): number {
  * skipping it once the carried length is long leaves a sawtooth of
  * underestimated lengths (e.g. 131 instead of 258 on uniform data) and
  * the optimal parse is forced into short matches.
+ *
+ * `totalLen` is the whole input's length: inputs of at most 2 MiB
+ * (grey / palette / grey+alpha forms, one or two bytes per sample)
+ * get the generous chain caps — their matches are sparser and the
+ * walk is cheap on so few positions — while larger inputs (RGB / RGBA,
+ * three or four bytes per sample) get the tight caps, where the walk
+ * is both expensive and mostly wasted because matches are dense.
  */
 export function findMatches(
   data: Uint8Array,
@@ -397,6 +404,7 @@ export function findMatches(
   nearDistOut: Uint16Array,
   vnearLenOut: Uint16Array,
   vnearDistOut: Uint16Array,
+  totalLen: number,
 ): void {
   const head = new Int32Array(32768);
   head.fill(-1);
@@ -444,7 +452,14 @@ export function findMatches(
       // a run just started, a region boundary — walk the full chain to
       // find a good match. This keeps the long-chain gain where it
       // matters while bounding the walk where a good match is in hand.
-      const chainCap = bestLen >= 200 ? 64 : bestLen >= 100 ? 192 : bestLen >= 48 ? 384 : maxChain;
+      // Chain caps by input size (see findMatches doc): generous for
+      // small inputs, tight for large ones. The walk is never skipped
+      // entirely — the near matches the DP needs live in the first
+      // (most-recent) chain candidates.
+      const generous = totalLen <= 2000000;
+      const chainCap = generous
+        ? (bestLen >= 200 ? 32 : bestLen >= 100 ? 128 : bestLen >= 48 ? 256 : maxChain)
+        : (bestLen >= 200 ? 16 : bestLen >= 100 ? 32 : bestLen >= 48 ? 64 : 128);
       let chain = 0;
       while (cand >= 0 && cand >= limit && chain < chainCap) {
         chain++;
@@ -894,12 +909,12 @@ const REFINE_ROUNDS = 4;
  * is emitted yet, so the caller can decide how to emit the block
  * (whole, or split) before writing any bits.
  */
-function blockTokens(data: Uint8Array, n: number, ws: Workspace): number {
+function blockTokens(data: Uint8Array, n: number, ws: Workspace, totalLen: number): number {
   // Which byte values occur in this block (for ensurePresentBytes).
   ws.present.fill(0);
   for (let i = 0; i < n; i++) ws.present[data[i]] = 1;
   // 1. Longest match at every position (plus the best near / very-near match).
-  findMatches(data, n, 512, ws.matchLen, ws.matchDist, ws.nearLen, ws.nearDist, ws.vnearLen, ws.vnearDist);
+  findMatches(data, n, 512, ws.matchLen, ws.matchDist, ws.nearLen, ws.nearDist, ws.vnearLen, ws.vnearDist, totalLen);
   // 2. Pass A: lazy tokenize with fixed costs -> frequencies.
   buildFixedCosts(ws);
   lazyTokenize(data, n, ws);
@@ -1140,14 +1155,14 @@ function emitTokenRange(
  * bit cost drops. A split is kept only when it strictly beats the
  * unsplit cost.
  */
-function compressBlockSplit(data: Uint8Array, n: number, isLast: boolean, w: BitWriter, ws: Workspace): void {
-  const count = blockTokens(data, n, ws);
+function compressBlockSplit(data: Uint8Array, n: number, isLast: boolean, w: BitWriter, ws: Workspace, totalLen: number): void {
+  const count = blockTokens(data, n, ws, totalLen);
   emitTokenRange(w, isLast, ws.toks, ws.dists, 0, count, 0);
 }
 
 /** Compress one block and append it to the bit writer. */
-function compressBlock(data: Uint8Array, n: number, isLast: boolean, w: BitWriter, ws: Workspace): void {
-  compressBlockSplit(data, n, isLast, w, ws);
+function compressBlock(data: Uint8Array, n: number, isLast: boolean, w: BitWriter, ws: Workspace, totalLen: number): void {
+  compressBlockSplit(data, n, isLast, w, ws, totalLen);
 }
 
 /**
@@ -1169,7 +1184,7 @@ export function deflateZlib(data: Uint8Array): Uint8Array {
     for (let b = 0; b < blocks; b++) {
       const from = b * BLOCK_SIZE;
       const n = Math.min(BLOCK_SIZE, data.length - from);
-      compressBlock(data.subarray(from, from + n), n, b === blocks - 1, w, ws);
+      compressBlock(data.subarray(from, from + n), n, b === blocks - 1, w, ws, data.length);
     }
     w.align();
   }
